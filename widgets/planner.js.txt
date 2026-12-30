@@ -1,0 +1,242 @@
+// My Planner 2027: calendar widget for Scriptable (iPhone and iPad). Read only.
+// Optional widget parameter: "month" shows the calendar in the small size too.
+const PLANNER_URL = "__URL__";
+const KEY = "__KEY__";
+
+const COLOURS = {
+  top: new Color("#fff1f3"), bottom: new Color("#f3cdd6"), ink: new Color("#2b0e18"), wine: new Color("#4a1628"),
+  pink: new Color("#b83e63"), soft: new Color("#7d4a5a"), white: new Color("#ffffff"), mark: new Color("#e8a9b7")
+};
+const CATEGORIES = { Work: "#4a1628", Exercise: "#b83e63", Personal: "#a3536d", Health: "#7d4a86", Study: "#23232b", Social: "#c23a78" };
+const MONTHS = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
+const DAYS = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+const display = size => new Font("Didot", size);
+const script = size => new Font("SnellRoundhand-Bold", size);
+const plain = size => Font.systemFont(size);
+const strong = size => Font.semiboldSystemFont(size);
+
+// ---------- dates and repetitions, the same rules as the planner ----------
+const pad = n => String(n).padStart(2, "0");
+const keyOf = d => d.getFullYear() + "-" + pad(d.getMonth() + 1) + "-" + pad(d.getDate());
+const dateOf = key => { const [y, m, d] = key.split("-").map(Number); return new Date(y, m - 1, d); };
+const plus = (key, days) => { const d = dateOf(key); d.setDate(d.getDate() + days); return keyOf(d); };
+const monday = key => plus(key, -((dateOf(key).getDay() + 6) % 7));
+const daysBetween = (a, b) => Math.round((dateOf(b) - dateOf(a)) / 864e5);
+
+function happensOn(event, key) {
+  if (key < event.date || (event.until && key > event.until) || (event.skip || []).includes(key)) return false;
+  switch (event.rep) {
+    case "day": return true;
+    case "every": return daysBetween(event.date, key) % Math.max(1, Math.round(event.n) || 2) === 0;
+    case "month": return key.slice(8) === event.date.slice(8);
+    case "year": return key.slice(5) === event.date.slice(5);
+    case "week":
+    case "week2": {
+      const days = event.days && event.days.length ? event.days : [dateOf(event.date).getDay()];
+      if (!days.includes(dateOf(key).getDay())) return false;
+      return event.rep === "week" || Math.round(daysBetween(monday(event.date), monday(key)) / 7) % 2 === 0;
+    }
+    default: return key === event.date;
+  }
+}
+
+// ---------- data, with a copy for when there is no connection ----------
+const files = FileManager.local();
+const cacheFile = files.joinPath(files.cacheDirectory(), "planner-widget.json");
+const now = new Date();
+const today = keyOf(now);
+let docs = null;
+let problem = "";
+try {
+  const request = new Request(PLANNER_URL + "/api/widget?from=" + plus(today, -45) + "&to=" + plus(today, 45));
+  request.headers = { Authorization: "Bearer " + KEY };
+  request.timeoutInterval = 12;
+  const answer = await request.loadJSON();
+  if (request.response.statusCode === 401) problem = "The password changed: copy this widget again from your planner";
+  else if (answer.docs) {
+    docs = answer.docs;
+    files.writeString(cacheFile, JSON.stringify(docs));
+  }
+} catch (error) {}
+if (!docs && !problem) {
+  if (files.fileExists(cacheFile)) docs = JSON.parse(files.readString(cacheFile));
+  else problem = "Could not reach your planner";
+}
+docs = docs || {};
+
+const itemsOf = name => (docs[name] && docs[name].items) || [];
+const agenda = key => [
+  ...itemsOf("study").filter(s => s.date === key).map(s => ({ t: "Exam: " + s.n, cat: "Study" })),
+  ...itemsOf("travels").filter(t => t.date && key >= t.date && key <= (t.to || t.date)).map(t => ({ t: "Trip: " + t.t, cat: "Social" })),
+  ...itemsOf("events").filter(e => happensOn(e, key))
+].sort((a, b) => (a.h || "").localeCompare(b.h || ""));
+
+const day = docs["d_" + today] || {};
+const todos = [
+  ...(day.top || []).filter(x => x.t && !x.d),
+  ...(day.list || []).filter(x => !x.d),
+  ...itemsOf("tasks").filter(x => !x.d && x.date && x.date <= today)
+];
+const time = pad(now.getHours()) + ":" + pad(now.getMinutes());
+const endOf = event => (event.h2 ? (event.h2 > event.h ? event.h2 : "24:00") : event.h);
+const upcoming = agenda(today).filter(e => !e.h || endOf(e) >= time);
+
+// ---------- pieces ----------
+function write(stack, text, font, colour, lines) {
+  const line = stack.addText(String(text));
+  line.font = font;
+  line.textColor = colour;
+  if (lines) line.lineLimit = lines;
+  return line;
+}
+
+function addTitle(stack, size) {
+  write(stack, DAYS[now.getDay()], script(size * 0.8), COLOURS.pink, 1);
+  write(stack, MONTHS[now.getMonth()] + " " + now.getDate(), display(size), COLOURS.wine, 1).minimumScaleFactor = 0.6;
+}
+
+function addList(stack, max, size) {
+  if (problem) return write(stack, problem, plain(size), COLOURS.soft, 4);
+  const rows = [
+    ...upcoming.map(e => ({ time: e.h || "", text: e.t, colour: CATEGORIES[e.cat] || CATEGORIES.Personal })),
+    ...todos.map(x => ({ text: x.t }))
+  ];
+  if (!rows.length) return write(stack, "Nothing left to do. Enjoy.", plain(size), COLOURS.soft, 2);
+  const shown = rows.length > max ? rows.slice(0, max - 1) : rows;
+  shown.forEach((row, i) => {
+    if (i) stack.addSpacer(size * 0.35);
+    const line = stack.addStack();
+    line.centerAlignContent();
+    line.spacing = 5;
+    const mark = line.addStack();
+    if (row.colour) {
+      mark.size = new Size(3, size + 3);
+      mark.backgroundColor = new Color(row.colour);
+      mark.cornerRadius = 1.5;
+    } else {
+      mark.size = new Size(size * 0.75, size * 0.75);
+      mark.borderColor = COLOURS.pink;
+      mark.borderWidth = 1;
+      mark.cornerRadius = size * 0.38;
+    }
+    if (row.time) write(line, row.time, strong(size - 1), COLOURS.pink, 1);
+    write(line, row.text, plain(size), COLOURS.ink, 1);
+  });
+  if (rows.length > shown.length) {
+    stack.addSpacer(size * 0.35);
+    write(stack, "and " + (rows.length - shown.length) + " more", plain(size - 1), COLOURS.soft, 1);
+  }
+}
+
+function addMonth(stack, width, height, size, withTitle) {
+  const year = now.getFullYear(), month = now.getMonth();
+  const total = new Date(year, month + 1, 0).getDate();
+  const offset = (new Date(year, month, 1).getDay() + 6) % 7;
+  if (withTitle) {
+    write(stack, MONTHS[month], display(size * 1.5), COLOURS.wine, 1);
+    stack.addSpacer(3);
+  }
+  const addCell = (row, text, colour, font, background) => {
+    const cell = row.addStack();
+    cell.size = new Size(width, height);
+    cell.centerAlignContent();
+    const circle = cell.addStack(), side = Math.min(width, height) - 1;
+    circle.size = new Size(side, side);
+    circle.centerAlignContent();
+    if (background) {
+      circle.backgroundColor = background;
+      circle.cornerRadius = side / 2;
+    }
+    write(circle, text, font, colour, 1).minimumScaleFactor = 0.6;
+  };
+  let row = stack.addStack();
+  ["M", "T", "W", "T", "F", "S", "S"].forEach(d => addCell(row, d, COLOURS.soft, strong(size - 1)));
+  for (let i = 0; i < Math.ceil((offset + total) / 7) * 7; i++) {
+    if (i % 7 === 0) row = stack.addStack();
+    const date = i - offset + 1;
+    if (date < 1 || date > total) {
+      addCell(row, " ", COLOURS.ink, plain(size));
+      continue;
+    }
+    const key = year + "-" + pad(month + 1) + "-" + pad(date);
+    const isToday = key === today;
+    const busy = agenda(key).some(e => e.cat !== "Work"); // work is not marked, so the rest stands out
+    addCell(row, date, isToday ? COLOURS.white : COLOURS.ink, isToday || busy ? strong(size) : plain(size), isToday ? COLOURS.pink : busy ? COLOURS.mark : null);
+  }
+}
+
+// ---------- sizes ----------
+function lockScreenWidget(widget, family) {
+  const next = upcoming[0];
+  if (family === "accessoryCircular") {
+    const count = widget.addText(String(todos.length));
+    count.font = Font.boldSystemFont(22);
+    count.centerAlignText();
+    const label = widget.addText("today");
+    label.font = plain(10);
+    label.centerAlignText();
+    return widget;
+  }
+  const text = problem || (next ? (next.h ? next.h + " " : "") + next.t : todos.length ? todos[0].t : "A free day");
+  const line = widget.addText(text);
+  if (family === "accessoryInline") return widget;
+  line.lineLimit = 2;
+  line.font = strong(14);
+  widget.addText(todos.length + (todos.length === 1 ? " to-do" : " to-dos")).font = plain(12);
+  return widget;
+}
+
+function build(family) {
+  const widget = new ListWidget();
+  widget.url = PLANNER_URL + "/";
+  widget.refreshAfterDate = new Date(Date.now() + 15 * 60000);
+  if (family.startsWith("accessory")) return lockScreenWidget(widget, family);
+
+  const gradient = new LinearGradient();
+  gradient.colors = [COLOURS.top, COLOURS.bottom];
+  gradient.locations = [0, 1];
+  widget.backgroundGradient = gradient;
+  widget.setPadding(14, 14, 14, 14);
+
+  if (family === "small") {
+    if (String(args.widgetParameter || "").trim().toLowerCase() === "month") addMonth(widget, 18, 16, 10, true);
+    else {
+      addTitle(widget, 20);
+      widget.addSpacer(6);
+      addList(widget, 4, 11);
+      widget.addSpacer();
+    }
+    return widget;
+  }
+  if (family === "large") {
+    addTitle(widget, 27);
+    widget.addSpacer(8);
+    const row = widget.addStack();
+    row.addSpacer();
+    const month = row.addStack();
+    month.layoutVertically();
+    addMonth(month, 36, 22, 13, false);
+    row.addSpacer();
+    widget.addSpacer(8);
+    addList(widget, 5, 13);
+    widget.addSpacer();
+    return widget;
+  }
+  const wide = family === "extraLarge";
+  const row = widget.addStack();
+  const month = row.addStack();
+  month.layoutVertically();
+  addMonth(month, wide ? 44 : 19, wide ? 33 : 16, wide ? 17 : 10, true);
+  row.addSpacer(wide ? 28 : 12);
+  const list = row.addStack();
+  list.layoutVertically();
+  addTitle(list, wide ? 32 : 19);
+  list.addSpacer(wide ? 10 : 5);
+  addList(list, wide ? 9 : 4, wide ? 16 : 12);
+  row.addSpacer();
+  return widget;
+}
+
+if (config.runsInWidget || config.runsInAccessoryWidget) Script.setWidget(build(config.widgetFamily || "medium"));
+else await build("large").presentLarge();
+Script.complete();

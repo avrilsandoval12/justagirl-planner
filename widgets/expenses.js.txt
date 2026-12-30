@@ -1,0 +1,356 @@
+// Quick expenses: widget for Scriptable (iPhone and iPad). It adds expenses and changes their
+// category; it cannot read your finances. It also takes text from Shortcuts automations:
+//   "amount|merchant|card"   an Apple Pay payment (the card is optional)
+//   "notice|app|text"        a payment notification from a bank or wallet app
+//   "app|name"               the app was closed: asks whether there was a payment
+const PLANNER_URL = "__URL__";
+const KEY = "__KEY__";
+
+// name in the planner, label on the button, icon
+const CATEGORIES = [
+  ["Groceries", "Groceries", "cart.fill"], ["Eating out", "Eating out", "fork.knife"], ["Transport", "Transport", "car.fill"],
+  ["Fun", "Fun", "ticket.fill"], ["Health", "Health", "cross.case.fill"], ["Clothes & beauty", "Clothes", "bag.fill"],
+  ["Home", "Home", "house.fill"], ["Sports", "Sports", "figure.walk"], ["Education", "Education", "book.fill"], ["Other", "Other", "ellipsis"]
+];
+const SYMBOLS = { USD: "$", EUR: "€" };
+const COLOURS = {
+  top: new Color("#fff1f3"), bottom: new Color("#f3cdd6"), wine: new Color("#4a1628"),
+  pink: new Color("#b83e63"), light: new Color("#ffe1e8"), white: new Color("#ffffff")
+};
+
+const pad = n => String(n).padStart(2, "0");
+const todayKey = () => { const d = new Date(); return d.getFullYear() + "-" + pad(d.getMonth() + 1) + "-" + pad(d.getDate()); };
+const newId = () => "w" + Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
+const simplify = text => String(text || "").toLowerCase().normalize("NFD").replace(/[\u0300-\u036f]/g, "").trim();
+
+function money(amount, currency) {
+  const [whole, cents] = (Math.round(amount * 100) / 100).toFixed(2).split(".");
+  return SYMBOLS[currency] + whole.replace(/\B(?=(\d{3})+$)/g, ",") + (cents === "00" ? "" : "." + cents);
+}
+
+// Reads 4,500 / 4,500.50 / 4.500,50 / 20.5: the last separator is a decimal one only if 1 or 2 digits follow.
+function parseAmount(text) {
+  const digits = String(text || "").replace(/[^\d.,]/g, "").replace(/[.,]+$/, "");
+  const parts = digits.match(/^(.*)[.,](\d{1,2})$/);
+  return Number(parts ? parts[1].replace(/[.,]/g, "") + "." + parts[2] : digits.replace(/[.,]/g, "")) || 0;
+}
+
+// ---------- files on this device ----------
+const files = FileManager.local();
+const pathOf = name => files.joinPath(files.documentsDirectory(), "planner-" + name + ".json");
+const load = (name, empty) => {
+  try { return files.fileExists(pathOf(name)) ? JSON.parse(files.readString(pathOf(name))) : empty; } catch (error) { return empty; }
+};
+const store = (name, value) => files.writeString(pathOf(name), JSON.stringify(value));
+
+// ---------- category by merchant; corrections are remembered ----------
+const RULES = [
+  ["Groceries", /market|grocer|aldi|lidl|tesco|walmart|costco|kroger|trader joe|whole foods|carrefour/],
+  ["Transport", /uber(?! ?eats)|lyft|taxi|metro|railway|parking|petrol|gas station|shell|chevron|\bbp\b/],
+  ["Health", /pharma|drugstore|\bcvs\b|walgreens|boots|clinic|dental|hospital|optic/],
+  ["Sports", /\bgym\b|fitness|decathlon|yoga|pilates|climbing/],
+  ["Clothes & beauty", /zara|h&m|uniqlo|sephora|salon|\bnails\b|shoes|cosmetic/],
+  ["Eating out", /cafe|coffee|starbucks|mcdonald|burger|restaurant|\bbar\b|pizz|sushi|bakery|eats|deliveroo|doordash/],
+  ["Home", /ikea|hardware|home depot|furniture/],
+  ["Fun", /cinema|theatre|theater|steam|ticket|museum/],
+  ["Education", /book|udemy|coursera/]
+];
+function categoryFor(merchant) {
+  const name = simplify(merchant);
+  const learned = load("merchants", {})[name];
+  if (learned) return learned;
+  const rule = RULES.find(([, pattern]) => pattern.test(name));
+  return rule ? rule[0] : "Other";
+}
+
+// ---------- queue: without a connection, expenses wait here and are sent later ----------
+const queue = () => load("queue", []);
+async function post(path, body) {
+  const request = new Request(PLANNER_URL + path);
+  request.method = "POST";
+  request.timeoutInterval = 10;
+  request.headers = { Authorization: "Bearer " + KEY, "Content-Type": "application/json" };
+  request.body = JSON.stringify(body);
+  const answer = await request.loadJSON();
+  return { status: request.response.statusCode, answer: answer };
+}
+async function sendQueue() {
+  let last = null;
+  for (const item of queue()) {
+    try {
+      const { status, answer } = await post("/api/expense", item);
+      if (status === 401) return { wrongKey: true, waiting: queue().length };
+      if (status !== 200) break;
+      last = answer;
+      store("queue", queue().filter(x => x.id !== item.id || !!x.fix !== !!item.fix));
+    } catch (error) { break; }
+  }
+  return { last: last, waiting: queue().length };
+}
+
+// ---------- notifications ----------
+const linkTo = values => URLScheme.forRunningScript() + "?" + Object.keys(values)
+  .filter(name => values[name] != null && values[name] !== "")
+  .map(name => name + "=" + encodeURIComponent(values[name])).join("&");
+async function notify(title, body, url) {
+  const message = new Notification();
+  message.title = title;
+  message.body = body;
+  if (url) message.openURL = url;
+  await message.schedule();
+}
+// The planner asks if its notifications are on, with its own icon. Otherwise Scriptable does.
+async function ask(title, body, details) {
+  try {
+    const { answer } = await post("/api/ask", Object.assign({ title: title, body: body }, details));
+    if (answer.push) return;
+  } catch (error) {}
+  await notify(title, body, linkTo(Object.assign({ from: "notification" }, details)));
+}
+async function chooseCategory(title) {
+  const sheet = new Alert();
+  sheet.title = title;
+  CATEGORIES.forEach(c => sheet.addAction(c[0]));
+  sheet.addCancelAction("Cancel");
+  const choice = await sheet.presentSheet();
+  return choice < 0 ? "" : CATEGORIES[choice][0];
+}
+
+// ---------- payments that arrive by themselves ----------
+// Apple Pay and the bank may both report a payment: it is saved once.
+function isRepeated(payment, source) {
+  const now = Date.now();
+  const recent = load("payments", []).filter(p => now - p.at < 5 * 60000);
+  const shop = simplify(payment.t);
+  const repeated = recent.some(p => p.n === payment.n && p.cur === payment.cur && (p.source !== source || (p.shop === shop && now - p.at < 60000)));
+  if (!repeated) store("payments", [...recent, { n: payment.n, cur: payment.cur, shop: shop, source: source, at: now }]);
+  return repeated;
+}
+
+async function savePayment(payment, source) {
+  if (isRepeated(payment, source)) return;
+  const expense = Object.assign({ id: newId(), cat: categoryFor(payment.t), date: todayKey(), auto: true, notify: true }, payment);
+  store("queue", [...queue(), expense]);
+  const { last, waiting, wrongKey } = await sendQueue();
+  if (last && last.push && !waiting) return;
+  const saved = last && !waiting;
+  const status = wrongKey ? "Not sent: the password changed, copy this script again."
+    : saved ? money(last.today[expense.cur], expense.cur) + " today."
+    : "It will be sent when there is a connection.";
+  const link = linkTo({ from: "notification", fix: expense.id, detail: expense.t, n: expense.n, cur: expense.cur, date: expense.date });
+  await notify(money(expense.n, expense.cur) + " on " + (saved ? last.cat : expense.cat), (expense.t ? expense.t + ". " : "") + status + " Tap to change the category.", link);
+}
+
+async function applePay(text) {
+  const [amount, merchant = "", card = ""] = text.split("|").map(part => part.trim());
+  if (/^[-−(]/.test(amount)) return; // a refund
+  const n = parseAmount(amount);
+  const method = "Apple Pay" + (card ? " · " + card.slice(0, 40) : "");
+  const cur = /€|EUR/i.test(amount) ? "EUR" : "USD";
+  const otherCurrency = /[£¥]|[a-z]/i.test(amount.replace(/US\$|USD|EUR/gi, ""));
+  if (!n || otherCurrency) {
+    const reason = otherCurrency ? "It was in another currency (" + amount + ")." : "The amount came empty. Shortcuts sent: “" + text.slice(0, 80) + "”.";
+    return ask("You paid" + (merchant ? " at " + merchant : " with Apple Pay"), reason + " Tap to add it.", { detail: merchant, method: method });
+  }
+  await savePayment({ n: n, cur: cur, t: merchant.slice(0, 200), method: method }, "apple pay");
+}
+
+const NOT_AN_EXPENSE = /you received|sent you|paid you|deposit|refund|declin|fail|cancel|cashback|reward|\bdue\b|statement|balance|code|save up to|% off|offer|request/;
+const TRANSFER = /you sent|transfer/;
+const PAYMENT = /you paid|you spent|payment (?:of|to)|purchase|charged|card (?:was )?used|transaction/;
+
+async function bankNotice(app, text) {
+  const simple = simplify(text);
+  if (NOT_AN_EXPENSE.test(simple)) return;
+  const amount = text.match(/(US\$|USD|EUR|\$|€)\s*(\d[\d.,]*)/i);
+  const n = amount ? parseAmount(amount[2]) : 0;
+  const cur = amount && /€|EUR/i.test(amount[1]) ? "EUR" : "USD";
+  const place = text.match(/\b(?:at|to)\s+(?!your\b|\d)([^.,;\n]{2,40}?)(?=\s+(?:for|with|on|from|was|using)\s|\s*[.,;\n!]|\s*$)/i);
+  const detail = place ? place[1].trim() : "";
+  const source = simplify(app);
+  if (!n) {
+    if (PAYMENT.test(simple)) await ask("Did you pay with " + app + "?", "The notification had no amount: " + text.slice(0, 90) + " Tap to add it.", { detail: detail, method: app });
+    return;
+  }
+  if (PAYMENT.test(simple) && !TRANSFER.test(simple)) return savePayment({ n: n, cur: cur, t: detail || app, method: app }, source);
+  if (isRepeated({ n: n, cur: cur, t: detail || simple.slice(0, 60) }, source)) return;
+  const about = TRANSFER.test(simple) ? "Transfer" + (detail ? " to " + detail : "") + "." : app + ": " + text.slice(0, 90);
+  await ask("Was " + money(n, cur) + " an expense?", about + " Tap to add it.", { n: n, cur: cur, detail: detail, method: app });
+}
+
+// ---------- adding by hand ----------
+async function addByHand(category, given) {
+  const form = new Alert();
+  form.title = category || "New expense";
+  form.message = "How much was it?";
+  form.addTextField("Amount", given.n ? String(given.n) : "").setDecimalPadKeyboard();
+  form.addTextField("Details (optional)", given.detail || "");
+  form.addAction("Save in dollars");
+  form.addAction("Save in euros");
+  form.addCancelAction("Cancel");
+  const choice = await form.presentAlert();
+  if (choice < 0) return;
+  const n = parseAmount(form.textFieldValue(0)), detail = form.textFieldValue(1).trim(), cur = choice === 1 ? "EUR" : "USD";
+  if (!n) {
+    const retry = new Alert();
+    retry.title = "The amount is missing";
+    retry.addAction("Try again");
+    retry.addCancelAction("Cancel");
+    return (await retry.presentAlert()) === 0 ? addByHand(category, Object.assign({}, given, { detail: detail })) : undefined;
+  }
+  const cat = category || await chooseCategory("What was it for?");
+  if (!cat) return;
+  store("queue", [...queue(), { id: newId(), n: n, cur: cur, cat: cat, t: detail, date: todayKey(), method: given.method || "", notify: true }]);
+  const { last, waiting, wrongKey } = await sendQueue();
+  if (wrongKey) {
+    const warning = new Alert();
+    warning.title = "Saved only on this device";
+    warning.message = "The planner password changed. Copy this script again from your planner to send it.";
+    warning.addAction("OK");
+    await warning.presentAlert();
+    return;
+  }
+  if (last && last.push && !waiting) return;
+  await notify(money(n, cur) + " on " + cat, waiting ? "Offline: it will be sent later." : "Saved. " + money(last.today[cur], cur) + " today.");
+}
+
+async function fixCategory(query) {
+  const cat = await chooseCategory(query.detail ? "Where does " + query.detail + " go?" : "Which category?");
+  if (!cat) return;
+  if (query.detail) store("merchants", Object.assign(load("merchants", {}), { [simplify(query.detail)]: cat }));
+  store("queue", [...queue(), { id: query.fix, n: Number(query.n), cur: query.cur, cat: cat, t: query.detail || "", date: query.date, fix: true }]);
+  await sendQueue();
+  await notify("Changed to " + cat, query.detail ? "Next time, " + query.detail + " goes straight there." : "Done.");
+}
+
+// ---------- widget ----------
+function build(family) {
+  const widget = new ListWidget();
+  const open = category => linkTo({ from: "widget", cat: category });
+  widget.url = open("");
+  const addIcon = (stack, name, size, colour) => {
+    const symbol = SFSymbol.named(name) || SFSymbol.named("circle.fill");
+    const image = stack.addImage(symbol.image);
+    image.imageSize = new Size(size, size);
+    image.tintColor = colour;
+  };
+  if (family === "accessoryInline") {
+    widget.addText("Add expense");
+    return widget;
+  }
+  if (family.startsWith("accessory")) {
+    const row = widget.addStack();
+    row.centerAlignContent();
+    row.spacing = 6;
+    addIcon(row, "plus.circle.fill", 24, COLOURS.white);
+    if (family === "accessoryRectangular") row.addText("Add expense").font = Font.semiboldSystemFont(15);
+    return widget;
+  }
+
+  const gradient = new LinearGradient();
+  gradient.colors = [COLOURS.top, COLOURS.bottom];
+  gradient.locations = [0, 1];
+  widget.backgroundGradient = gradient;
+  widget.setPadding(12, 12, 12, 12);
+  const waiting = queue().length;
+  const addTitle = (stack, size) => {
+    const title = stack.addText("Expenses");
+    title.font = new Font("SnellRoundhand-Bold", size);
+    title.textColor = COLOURS.pink;
+    title.lineLimit = 1;
+  };
+
+  if (family === "small") {
+    addTitle(widget, 24);
+    widget.addSpacer();
+    const row = widget.addStack();
+    row.addSpacer();
+    addIcon(row, "plus.circle.fill", 58, COLOURS.pink);
+    row.addSpacer();
+    widget.addSpacer();
+    const hint = widget.addText(waiting ? waiting + " not sent yet" : "Tap to add");
+    hint.font = Font.systemFont(12);
+    hint.textColor = COLOURS.wine;
+    return widget;
+  }
+
+  // The width of a widget depends on the device: this keeps the buttons from being cut off.
+  const tablet = Device.isPad(), screen = Device.screenSize();
+  const width = (tablet ? 305 : Math.min(338, Math.min(screen.width, screen.height) * 0.845)) - 24;
+  const layout = {
+    medium: { columns: 4, width: Math.floor((width - 21) / 4), height: 47, icon: 17, text: 11, gap: 7 },
+    large: { columns: 2, width: Math.floor((width - 8) / 2), height: tablet ? 39 : 46, icon: 18, text: 14, gap: 8 },
+    extraLarge: { columns: 5, width: 110, height: 110, icon: 32, text: 15, gap: 10 }
+  }[family];
+
+  const header = widget.addStack();
+  header.centerAlignContent();
+  addTitle(header, family === "medium" ? 18 : 28);
+  header.addSpacer();
+  if (waiting) {
+    const label = header.addText(waiting + " not sent yet");
+    label.font = Font.systemFont(11);
+    label.textColor = COLOURS.wine;
+  }
+  widget.addSpacer(family === "medium" ? 5 : 8);
+
+  // The medium size fits 8: the 7 most used and "More", which asks for the category.
+  const buttons = family === "medium" ? [...CATEGORIES.slice(0, 7), ["", "More", "ellipsis"]] : CATEGORIES;
+  for (let i = 0; i < buttons.length; i += layout.columns) {
+    if (i) widget.addSpacer(layout.gap);
+    const line = widget.addStack();
+    line.addSpacer();
+    const row = line.addStack();
+    row.spacing = layout.gap;
+    buttons.slice(i, i + layout.columns).forEach(([category, label, icon], j) => {
+      const dark = (i / layout.columns + j) % 2 === 0, colour = dark ? COLOURS.white : COLOURS.wine;
+      const button = row.addStack();
+      button.size = new Size(layout.width, layout.height);
+      button.layoutVertically();
+      button.backgroundColor = dark ? COLOURS.pink : COLOURS.light;
+      button.cornerRadius = 13;
+      button.url = open(category);
+      button.addSpacer();
+      const top = button.addStack();
+      top.addSpacer();
+      addIcon(top, icon, layout.icon, colour);
+      top.addSpacer();
+      button.addSpacer(2);
+      const bottom = button.addStack();
+      bottom.addSpacer();
+      const text = bottom.addText(label);
+      text.font = Font.semiboldSystemFont(layout.text);
+      text.textColor = colour;
+      text.lineLimit = 1;
+      text.minimumScaleFactor = 0.6;
+      bottom.addSpacer();
+      button.addSpacer();
+    });
+    line.addSpacer();
+  }
+  widget.addSpacer();
+  return widget;
+}
+
+// Depending on the Scriptable version, Shortcuts hands the text over as a parameter or as a list of texts.
+const parameter = args.shortcutParameter;
+const fromShortcuts = parameter != null && parameter !== "" ? String(parameter) : (args.plainTexts || []).join("").trim();
+
+if (config.runsInWidget || config.runsInAccessoryWidget) {
+  if (queue().length) await sendQueue();
+  const widget = build(config.widgetFamily || "medium");
+  widget.refreshAfterDate = new Date(Date.now() + (queue().length ? 15 : 360) * 60000);
+  Script.setWidget(widget);
+} else if (fromShortcuts) {
+  const message = fromShortcuts.match(/^\s*(notice|app)\s*\|\s*([^|]*)\|?([\s\S]*)$/i);
+  if (!message) await applePay(fromShortcuts);
+  else if (message[1].toLowerCase() === "notice") await bankNotice(message[2].trim() || "Bank", message[3].replace(/\s+/g, " ").trim());
+  else await ask("Did you pay with " + message[2].trim() + "?", "Tap to add the expense, or ignore this.", { method: message[2].trim() });
+} else {
+  const query = args.queryParameters || {};
+  const known = CATEGORIES.find(c => c[0] === query.cat);
+  if (query.fix) await fixCategory(query);
+  else await addByHand(known ? known[0] : "", query);
+  if (query.from) App.close();
+}
+Script.complete();

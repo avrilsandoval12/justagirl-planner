@@ -1,0 +1,195 @@
+// To-dos: keeps your planner and the "Planner" list in Apple Reminders in step. No other list is touched.
+// Use it on one device only; iCloud takes the list to the rest.
+const PLANNER_URL = "__URL__";
+const KEY = "__KEY__";
+const LIST = "Planner";
+
+const files = FileManager.local(), folder = files.documentsDirectory();
+const STATE_FILE = files.joinPath(folder, "planner-reminders.json"), LOCK_FILE = files.joinPath(folder, "planner-reminders.lock");
+
+const pad = n => String(n).padStart(2, "0");
+const keyOf = d => d.getFullYear() + "-" + pad(d.getMonth() + 1) + "-" + pad(d.getDate());
+const dateOf = key => { const [y, m, d] = key.split("-").map(Number); return new Date(y, m - 1, d); };
+const plus = (key, days) => { const d = dateOf(key); d.setDate(d.getDate() + days); return keyOf(d); };
+const today = keyOf(new Date()), FROM = plus(today, -60), TO = plus(today, 120);
+
+// The same reminder always gets the same id, so a retry never creates it twice.
+function idFor(text) {
+  let a = 5381, b = 52711;
+  for (const c of text) {
+    a = ((a * 33) ^ c.charCodeAt(0)) >>> 0;
+    b = ((b * 31) ^ c.charCodeAt(0)) >>> 0;
+  }
+  return "r" + a.toString(36) + b.toString(36);
+}
+
+async function callPlanner(ops) {
+  const request = new Request(PLANNER_URL + "/api/todos?from=" + FROM + "&to=" + TO);
+  request.timeoutInterval = 15;
+  request.headers = { Authorization: "Bearer " + KEY, "Content-Type": "application/json" };
+  if (ops) {
+    request.method = "POST";
+    request.body = JSON.stringify({ ops: ops });
+  }
+  const answer = await request.loadJSON(), status = request.response.statusCode;
+  if (status === 401) throw new Error("The planner password changed: copy this script again");
+  if (status !== 200) throw new Error("The planner did not answer");
+  return answer.items;
+}
+
+const dueKey = reminder => (reminder.dueDate ? keyOf(reminder.dueDate) : "");
+function setDue(reminder, key) {
+  if (!key) {
+    reminder.dueDate = null;
+    return;
+  }
+  reminder.dueDate = dateOf(key);
+  reminder.dueDateIncludesTime = false;
+}
+
+// Three-way sync: what each side says now is compared with what both said last time (`state.links`).
+async function sync() {
+  const list = await Calendar.findOrCreateForReminders(LIST);
+  const reminders = await Reminder.all([list]);
+  const items = await callPlanner();
+  let state = { list: list.identifier, links: {} };
+  if (files.fileExists(STATE_FILE)) {
+    try {
+      const saved = JSON.parse(files.readString(STATE_FILE));
+      if (saved.list === list.identifier) state = saved;
+    } catch (error) {}
+  }
+
+  const byId = new Map(reminders.map(r => [r.identifier, r]));
+  const byKey = new Map(items.map(i => [i.k, i]));
+  const links = {}, linked = new Set(), deleted = new Set(), ops = [], changes = [];
+
+  // If many vanish at once they were probably not deleted by hand: nothing is removed from the planner.
+  const missing = Object.keys(state.links).filter(k => !byId.has(state.links[k].r) && byKey.has(k) && !byKey.get(k).d);
+  const mayDelete = missing.length <= 5;
+
+  for (const k of Object.keys(state.links)) {
+    const last = state.links[k], reminder = byId.get(last.r), item = byKey.get(k);
+    const day = k.startsWith("d_") ? k.slice(2, 12) : "";
+    if (reminder) linked.add(last.r);
+    if (day && (day < FROM || day > TO)) {
+      if (reminder) links[k] = last;
+      continue;
+    }
+    if (!item) {
+      if (reminder) changes.push(() => reminder.remove());
+      continue;
+    }
+    if (!reminder) {
+      if (item.d) links[k] = last;
+      else if (mayDelete) {
+        ops.push({ op: "delete", k: k });
+        deleted.add(k);
+      }
+      continue;
+    }
+
+    const now = { r: last.r, t: item.t, d: !!item.d, date: item.date || "" }, op = { op: "edit", k: k };
+    if (reminder.isCompleted !== last.d) {
+      if (reminder.isCompleted !== now.d) op.d = now.d = reminder.isCompleted;
+    } else if (now.d !== last.d) changes.push(() => { reminder.isCompleted = now.d; reminder.save(); });
+    if (reminder.title.trim() && reminder.title !== last.t) {
+      if (reminder.title !== now.t) op.t = now.t = reminder.title;
+    } else if (now.t !== last.t) changes.push(() => { reminder.title = now.t; reminder.save(); });
+    if (!day && dueKey(reminder) !== last.date) {
+      if (dueKey(reminder) !== now.date) op.date = now.date = dueKey(reminder);
+    } else if (now.date !== last.date) changes.push(() => { setDue(reminder, now.date); reminder.save(); });
+    if (Object.keys(op).length > 2) ops.push(op);
+    links[k] = now;
+  }
+
+  const unlinked = reminders.filter(r => !linked.has(r.identifier) && !r.isCompleted && r.title.trim());
+  for (const item of items) {
+    if (links[item.k] || deleted.has(item.k) || item.d) continue;
+    // An identical reminder that is not linked yet (after reinstalling, say) is linked, not duplicated.
+    const i = unlinked.findIndex(r => r.title.trim() === item.t.trim());
+    const reminder = i >= 0 ? unlinked.splice(i, 1)[0] : new Reminder();
+    if (i < 0) {
+      reminder.title = item.t;
+      reminder.calendar = list;
+      if (item.k.includes("|top|")) reminder.priority = 1;
+    }
+    changes.push(() => {
+      setDue(reminder, item.date);
+      reminder.save();
+      links[item.k] = { r: reminder.identifier, t: item.t, d: false, date: item.date || "" };
+    });
+  }
+  for (const reminder of unlinked) {
+    const id = idFor(reminder.identifier), date = dueKey(reminder);
+    ops.push({ op: "create", id: id, t: reminder.title, date: date });
+    links["tasks|items|" + id] = { r: reminder.identifier, t: reminder.title, d: false, date: date };
+  }
+
+  // The planner goes first: if it fails, Reminders stays as it was and the next run tries again.
+  for (let i = 0; i < ops.length; i += 100) await callPlanner(ops.slice(i, i + 100));
+  changes.forEach(change => change());
+  files.writeString(STATE_FILE, JSON.stringify({ list: list.identifier, links: links }));
+  return Reminder.allIncomplete([list]);
+}
+
+// Keeps the widget and the automation from syncing at the same time.
+async function syncAlone() {
+  const now = Date.now(), since = files.fileExists(LOCK_FILE) ? Number(files.readString(LOCK_FILE)) : 0;
+  if (now - since < 40000) return null;
+  files.writeString(LOCK_FILE, String(now));
+  try { return await sync(); } finally { files.writeString(LOCK_FILE, "0"); }
+}
+
+function build(reminders, problem) {
+  const pink = new Color("#b83e63"), widget = new ListWidget(), gradient = new LinearGradient();
+  gradient.colors = [new Color("#fff1f3"), new Color("#f3cdd6")];
+  gradient.locations = [0, 1];
+  widget.backgroundGradient = gradient;
+  widget.setPadding(14, 14, 14, 14);
+  widget.url = "x-apple-reminderkit://";
+  widget.refreshAfterDate = new Date(Date.now() + 15 * 60000);
+  const title = widget.addText("To-dos");
+  title.font = new Font("SnellRoundhand-Bold", 21);
+  title.textColor = pink;
+  widget.addSpacer(5);
+  const due = reminders.filter(r => !r.dueDate || dueKey(r) <= today).sort((a, b) => (b.priority === 1) - (a.priority === 1));
+  if (!due.length) {
+    const text = widget.addText(problem || "All done. Enjoy.");
+    text.font = Font.systemFont(13);
+    text.textColor = new Color("#7d4a5a");
+  }
+  due.slice(0, config.widgetFamily === "large" ? 13 : 5).forEach(reminder => {
+    const row = widget.addStack();
+    row.centerAlignContent();
+    row.spacing = 7;
+    const circle = row.addStack();
+    circle.size = new Size(11, 11);
+    circle.borderWidth = 1.2;
+    circle.borderColor = pink;
+    circle.cornerRadius = 5.5;
+    const text = row.addText(reminder.title);
+    text.font = Font.systemFont(13);
+    text.textColor = new Color("#2b0e18");
+    text.lineLimit = 1;
+    widget.addSpacer(4);
+  });
+  widget.addSpacer();
+  return widget;
+}
+
+let reminders = null, problem = "";
+try { reminders = await syncAlone(); } catch (error) { problem = error.message; }
+if (config.runsInWidget) {
+  if (!reminders) {
+    try { reminders = await Reminder.allIncomplete([await Calendar.findOrCreateForReminders(LIST)]); } catch (error) { reminders = []; }
+  }
+  Script.setWidget(build(reminders, problem));
+} else if (config.runsInApp) {
+  const result = new Alert();
+  result.title = problem ? "Could not sync" : "To-dos in step";
+  result.message = problem || (reminders ? reminders.length + " open in the " + LIST + " list in Reminders." : "It was already syncing.");
+  result.addAction("Done");
+  await result.presentAlert();
+}
+Script.complete();
